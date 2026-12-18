@@ -6,13 +6,50 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+          - runner: ubuntu-24.04-arm
+          - runner: ubuntu-24.04
+            container: linux/386
+            configure: --host=x86
+          - runner: ubuntu-24.04-arm
+            container: linux/arm/v7
+            configure: --host=arm32
     defaults:
       run:
-        shell: bash
+        shell: ${{ matrix.container && format('docker exec -w {0} -e RUNNER_TEMP -e GITHUB_ENV -e GITHUB_PATH -e PATH -e LD_LIBRARY_PATH -e LIBRARY_PATH -e CPATH debian bash -e -o pipefail {{0}}', github.workspace) || 'bash' }}
     steps:
       - name: Clone project
         uses: actions/checkout@v4
+
+      - name: Start a debian:bookworm container
+        id: container
+        if: matrix.container
+        shell: bash
+        run: |
+          lscpu | grep -E '^(Architecture|CPU op-mode|Model name)'
+          docker run -d --name debian --platform ${{ matrix.container }} -v /home/runner/work:/home/runner/work debian:bookworm sleep infinity
+          sleep 2
+          if [ "$(docker inspect -f '{{.State.Running}}' debian)" != true ]; then
+            docker logs debian 2>&1 | tee "$RUNNER_TEMP/container.log"
+            grep -q 'exec format error' "$RUNNER_TEMP/container.log"
+            echo "::warning::This CPU runs no ${{ matrix.container }} code: the container is run under qemu-user-static, and valgrind is skipped"
+            docker rm debian
+            sudo apt-get update -qq
+            sudo apt-get install -qq -y --no-install-recommends qemu-user-static
+            printf '%s' ':qemu-arm:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x28\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/bin/qemu-arm-static:F' \
+              | sudo tee /proc/sys/fs/binfmt_misc/register > /dev/null
+            docker run -d --name debian --platform ${{ matrix.container }} -v /home/runner/work:/home/runner/work debian:bookworm sleep infinity
+            echo "valgrind=false" >> "$GITHUB_OUTPUT"
+          fi
+          docker exec debian bash -ec '
+            apt-get update -qq
+            apt-get install -qq -y --no-install-recommends ca-certificates curl git make gcc clang libc6-dev libssl-dev python3 sudo > /dev/null
+            git config --global --add safe.directory "*"'
 
       - name: Compare libntruprime-20260717 with the tarball of SOURCE
         run: |
@@ -58,7 +95,7 @@ jobs:
             curl -fsSL -o "$RUNNER_TEMP/$name.tar.gz" "$1"
             echo "$2  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c
             tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
-            (cd "$RUNNER_TEMP/$name" && ./configure --prefix="$prefix" && make -j"$(nproc)" install)
+            (cd "$RUNNER_TEMP/$name" && ./configure --prefix="$prefix" ${{ matrix.configure }} && make -j"$(nproc)" install)
           done
           echo "$prefix/bin" >> "$GITHUB_PATH"
           {
@@ -72,7 +109,7 @@ jobs:
         run: |
           cp -a libntruprime-20260717 "$RUNNER_TEMP/libntruprime"
           cd "$RUNNER_TEMP/libntruprime"
-          ./configure --prefix="$RUNNER_TEMP/prefix" --no-trim
+          ./configure --prefix="$RUNNER_TEMP/prefix" --no-trim ${{ matrix.configure }}
           make -j"$(nproc)" install
 
       - name: Run ntruprime-test for each implementation of simplex_libntruprime
@@ -96,7 +133,7 @@ jobs:
           exit $status
 
       - name: Run ntruprime-test under valgrind for each implementation of simplex_libntruprime
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.container.outputs.valgrind != 'false' }}
         timeout-minutes: 90
         run: |
           xargs -P "$(nproc)" -L 1 sh -c 'env valgrind_multiplier=1 valgrind -q --error-exitcode=99 \
